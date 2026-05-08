@@ -7,7 +7,7 @@ completion_samples/*
 
 *.hatchet
 nvidia_kernel/*
-wandb
+wandb/
 .vscode
 results
 **/__pycache__/
@@ -36,6 +36,13 @@ tasks_2*
 # generated temp
 tmp*/
 pymp-*
+
+# GB10 / local dev artifacts
+.venv/
+*.venv/
+.env
+torch_extensions/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

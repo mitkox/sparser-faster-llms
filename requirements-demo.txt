@@ -1,0 +1,5 @@
+transformers==4.56.2
+huggingface-hub
+hf-transfer>=0.1.9
+matplotlib
+tqdm

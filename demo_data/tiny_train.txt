@@ -1,0 +1,6 @@
+Sparse language models can skip most feed-forward activations after a ReLU gate.
+The TwELL format packs nonzero gate activations by tile so sparse projection kernels can read them efficiently.
+This tiny local corpus is only for checking that the training pipeline starts, runs, and writes metrics.
+For a real run, use the FineWeb configuration from the repository configs.
+GB10 demo training should use CUDA 13.1, bf16, SDPA attention, and the sparse gated MLP training path.
+The smoke test intentionally keeps the model small and the sequence length short.

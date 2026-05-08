@@ -25,6 +25,45 @@ bash scripts/install.sh
 # bash scripts/install.sh --uv
 ```
 
+### GB10 / CUDA 13.1
+
+On NVIDIA GB10 (DGX Spark), use the CUDA 13.1 toolkit for local extension builds
+and PyTorch's CUDA 13.0 (`cu130`) wheels:
+
+```bash
+cd sparser-faster-llms
+python -m venv .venv
+source .venv/bin/activate
+
+export CUDA_HOME=/usr/local/cuda-13.1
+export CUDA_PATH="$CUDA_HOME"
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+export TORCH_CUDA_ARCH_LIST=12.1a
+
+bash scripts/install.sh --build-twell
+```
+
+On GB10, TwELL selects a CUDA-core dense-to-TwELL gate projection backend
+instead of the Hopper WGMMA/TMA D2T backend that CUDA rejects for `sm_121`.
+The packed sparse projection kernels are shared with the Hopper path.
+
+The default install path is aimed at benchmarking/demo use and avoids optional
+training packages that may need extra platform-specific builds. For full
+training dependencies, run:
+
+```bash
+bash scripts/install.sh --full
+```
+
+FlashAttention is optional on GB10. The original prebuilt wheel was
+CUDA 12.8/x86_64-specific, so the installer skips it unless you request a local
+source build:
+
+```bash
+bash scripts/install.sh --flash-attn
+```
+
 ## Repo Structure
 
 ```text
@@ -38,10 +77,23 @@ bash scripts/install.sh
 │   ├── sparse_models.py         # Sparse model definitions
 │   ├── sparse_testing_utils.py  # Sparse -> HF / TwELL conversion helpers
 │   └── twell_modules/           # TwELL CUDA kernels
+│       ├── matmul_d2t.cu        # Dense-to-TwELL gate proj (Hopper WGMMA/TMA)
+│       ├── matmul_d2t_gb10.cu   # Dense-to-TwELL gate proj (GB10 CUDA-core)
+│       ├── matmul_t2d*.cu       # TwELL-to-dense kernels
+│       ├── matmul_gated_t2d.cu  # Gated TwELL-to-dense fused kernel
+│       ├── mlp_twell.cu         # TwELL MLP fused kernel
+│       ├── twell.cpp            # C++ extension binding
+│       └── twell.py             # Python API and JIT loader
+├── demo_data/
+│   └── tiny_train.txt           # Tiny corpus for smoke-testing the training pipeline
 ├── energy_utils.py              # Optional GPU energy measurement helpers
 ├── launch.sh                    # Main multi-GPU training entrypoint
 ├── load_dataset.py              # Dataset loading glue
-├── scripts/install.sh           # Minimal installation script
+├── requirements-demo.txt        # Lightweight requirements for benchmarking/demo
+├── requirements.txt             # Full training requirements
+├── scripts/
+│   ├── check_gb10_cuda.py       # Preflight CUDA checks and optional TwELL compile
+│   └── install.sh               # Installation script (supports --uv, --full, --build-twell, --flash-attn)
 ├── train.py                     # Hydra training entrypoint
 └── trainers/
     └── logging_trainer.py       # Trainer used by the public training path
@@ -63,6 +115,20 @@ We release pretrained sparse checkpoints on the Hugging Face Hub at:
 - `SakanaAI/SparseLM2B`
 
 You can benchmark our kernels against the Hugging Face PyTorch reference with our benchmarking scripts `benchmark_inference.py`, e.g.:
+
+```bash
+python benchmark_inference.py \
+  --model-path SakanaAI/SparseLM1.5B \
+  --batch-size 1 \
+  --seq-len 256 \
+  --reps 20 \
+  --warmup-reps 3 \
+  --attn-implementation sdpa \
+  --implementations auto \
+  --out-csv results/benchmark_inference/SparseLM1.5B_gb10_demo.csv
+```
+
+For the original larger benchmark:
 
 ```bash
 python benchmark_inference.py \
@@ -95,6 +161,38 @@ python benchmark_inference.py \
 ```
 
 You can benchmark your own local sparse models by overriding `--model-path /path/to/local/checkpoint_dir`.
+
+## Training Smoke-Test (GB10 / CPU)
+
+A tiny demo corpus (`demo_data/tiny_train.txt`) lets you verify the full training
+pipeline without downloading any dataset. The command below runs 100 steps on a
+single GPU with a miniature model config (suitable for any GB10 or H100 node):
+
+```bash
+WANDB_MODE=disabled python train.py \
+  run_cfg@_global_=sparsity_gated_0p5b \
+  model_args.attn_implementation=sdpa \
+  report_to=null \
+  max_steps=100 num_train_epochs=1 \
+  train_batch_size=1 per_device_train_batch_size=1 \
+  gradient_accumulation_steps=1 \
+  max_seq_length=64 \
+  model_custom_config.max_position_embeddings=64 \
+  model_custom_config.hidden_size=128 \
+  model_custom_config.intermediate_size=256 \
+  model_custom_config.sparsity_new_intermediate_size=256 \
+  model_custom_config.num_hidden_layers=2 \
+  model_custom_config.num_attention_heads=4 \
+  model_custom_config.num_key_value_heads=4 \
+  dataset_id_or_path=null dataset_local_directory=null \
+  +make_dataset_fn.train_file=demo_data/tiny_train.txt \
+  validation_split_percentage=20 \
+  data_preprocessing_num_workers=1 \
+  dataloader_num_workers=0 dataloader_prefetch_factor=null \
+  do_eval=false eval_strategy=no \
+  save_strategy=no save_final_model=false \
+  output_dir=results/smoke_test
+```
 
 ## Training (Torch)
 

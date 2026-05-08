@@ -6,10 +6,36 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from torch.utils.cpp_extension import CUDA_HOME, load
+from torch.utils import cpp_extension
+from torch.utils.cpp_extension import load
 
-# Hopper kernels: compile for sm90a by default.
-os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "9.0a")
+# TwELL uses architecture-specific WGMMA/TMA instructions. Pick a concrete
+# target for the current CUDA device, while still allowing users to override.
+def _default_cuda_arch_list() -> str:
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        if major >= 12:
+            return f"{major}.{minor}a"
+        if major == 9:
+            return "9.0a"
+    return "9.0a"
+
+
+os.environ.setdefault("TORCH_CUDA_ARCH_LIST", _default_cuda_arch_list())
+
+CUDA_HOME = cpp_extension.CUDA_HOME
+
+
+def _resolve_cuda_home() -> str | None:
+    """Returns the CUDA toolkit path used for local extension builds."""
+    global CUDA_HOME
+    CUDA_HOME = (
+        os.environ.get("CUDA_HOME")
+        or os.environ.get("CUDA_PATH")
+        or cpp_extension.CUDA_HOME
+    )
+    return CUDA_HOME
+
 
 _BASE_DIR = Path(__file__).resolve().parent
 _DEFAULT_EXT_NAME = "twell_prod_ext"
@@ -20,6 +46,7 @@ _SUPPORTED_COMPRESSION_FACTORS: Final[set[int]] = {2, 4, 8}
 ALGORITHM_SPECS = {
     "twell_d2t": {
         "source": "matmul_d2t.cu",
+        "gb10_source": "matmul_d2t_gb10.cu",
         "deps": [],
     },
     "twell_t2d": {
@@ -35,6 +62,34 @@ ALGORITHM_SPECS = {
         "deps": ["twell_d2t", "twell_t2d", "twell_gated_t2d"],
     },
 }
+
+
+def _arch_list_tokens() -> list[str]:
+    """Returns normalized CUDA arch-list tokens used for extension builds."""
+    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "")
+    return [token.strip().lower() for token in arch_list.replace(";", " ").split()]
+
+
+def _uses_gb10_d2t_backend() -> bool:
+    """Returns whether to build the GB10-compatible CUDA-core D2T backend."""
+    backend = os.environ.get("TWELL_D2T_BACKEND", "auto").strip().lower()
+    if backend in {"gb10", "cuda_core", "cuda-core"}:
+        return True
+    if backend in {"hopper", "wgmma"}:
+        return False
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        if (major, minor) >= (12, 1):
+            return True
+    return any(token.startswith("12.1") for token in _arch_list_tokens())
+
+
+def _source_for_algorithm(key: str) -> str:
+    """Returns the CUDA source file for an algorithm under the active backend."""
+    spec = ALGORITHM_SPECS[key]
+    if key == "twell_d2t" and _uses_gb10_d2t_backend():
+        return spec["gb10_source"]
+    return spec["source"]
 
 
 def sparse_algorithms() -> list[str]:
@@ -74,9 +129,16 @@ def _resolve_algorithms_with_deps(selected: list[str]) -> list[str]:
     return resolved
 
 
+def _backend_key_for_algorithms(selected: list[str]) -> str:
+    if "twell_d2t" in selected and _uses_gb10_d2t_backend():
+        return "gb10"
+    return "hopper"
+
+
 def _ext_name_for_algorithms(selected: list[str]) -> str:
     """Builds a deterministic extension name for one algorithm set."""
-    digest = hashlib.sha1(",".join(selected).encode("utf-8")).hexdigest()[:10]
+    key = f"{_backend_key_for_algorithms(selected)}:{','.join(selected)}"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
     return f"{_DEFAULT_EXT_NAME}_{digest}"
 
 
@@ -86,10 +148,11 @@ def load_ext(
     verbose: bool = False,
 ):
     """Builds and loads the requested TwELL extension variant."""
+    cuda_home = _resolve_cuda_home()
     selected = _resolve_algorithms_with_deps(
         _validate_algorithms(algorithms or ["twell_d2t"])
     )
-    sources = [str(_BASE_DIR / ALGORITHM_SPECS[key]["source"]) for key in selected]
+    sources = [str(_BASE_DIR / _source_for_algorithm(key)) for key in selected]
     sources.append(str(_BASE_DIR / "twell.cpp"))
 
     cuda_cflags = [
@@ -98,9 +161,16 @@ def load_ext(
         "--expt-relaxed-constexpr",
         "--expt-extended-lambda",
     ]
+    if cuda_home is not None and "12.1" in str(cuda_home):
+        cuda_cflags.extend(
+            [
+                "-D__NV_ATOMIC_RELAXED=0",
+                "-D__NV_THREAD_SCOPE_BLOCK=2",
+            ]
+        )
     extra_ldflags = []
-    if CUDA_HOME is not None:
-        extra_ldflags.append(f"-L{Path(CUDA_HOME) / 'lib64' / 'stubs'}")
+    if cuda_home is not None:
+        extra_ldflags.append(f"-L{Path(cuda_home) / 'lib64' / 'stubs'}")
     extra_ldflags.append("-lcuda")
 
     return load(
@@ -113,7 +183,7 @@ def load_ext(
     )
 
 
-_EXT_CACHE: dict[tuple[str, ...], object] = {}
+_EXT_CACHE: dict[tuple[tuple[str, ...], str], object] = {}
 
 
 def get_ext(
@@ -124,7 +194,7 @@ def get_ext(
     selected = _resolve_algorithms_with_deps(
         _validate_algorithms(algorithms or ["twell_d2t"])
     )
-    cache_key = tuple(selected)
+    cache_key = (tuple(selected), _backend_key_for_algorithms(selected))
     module = _EXT_CACHE.get(cache_key)
     if module is None:
         module = load_ext(

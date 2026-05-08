@@ -49,72 +49,49 @@ def parse_args():
     parser.add_argument("--warmup-reps", type=int, default=5)
     parser.add_argument("--measure-energy", action="store_true", default=False)
     parser.add_argument("--flex-kernels", action="store_true", default=False)
+    parser.add_argument(
+        "--implementations",
+        choices=("auto", "torch", "twell", "both"),
+        default="auto",
+        help="Which implementation(s) to benchmark. auto runs both torch and TwELL.",
+    )
+    parser.add_argument(
+        "--attn-implementation",
+        choices=("sdpa", "eager", "flash_attention_2"),
+        default="sdpa",
+        help="Attention backend for the dense PyTorch reference model.",
+    )
     return parser.parse_args()
 
 
 def configure_twell_cuda_home() -> None:
+    candidates = []
+    for env_name in ("CUDA_HOME", "CUDA_PATH"):
+        env_value = os.environ.get(env_name)
+        if env_value:
+            candidates.append(Path(env_value))
     torch_cuda = getattr(torch.version, "cuda", None)
-    if torch_cuda is None:
+    if torch_cuda:
+        candidates.extend(
+            [
+                Path(f"/usr/local/cuda-{torch_cuda}"),
+                Path(f"/home/common_modules/cuda/cuda-{torch_cuda}"),
+            ]
+        )
+    candidates.extend([Path("/usr/local/cuda-13.1"), Path("/usr/local/cuda")])
+
+    cuda_home = next((candidate for candidate in candidates if candidate.exists()), None)
+    if cuda_home is None:
         return
 
-    preferred_cuda_home = Path(f"/home/common_modules/cuda/cuda-{torch_cuda}")
-    if not preferred_cuda_home.exists():
-        return
-
-    os.environ["CUDA_HOME"] = str(preferred_cuda_home)
-    os.environ["CUDA_PATH"] = str(preferred_cuda_home)
-    os.environ["PATH"] = f"{preferred_cuda_home / 'bin'}:{os.environ.get('PATH', '')}"
+    os.environ["CUDA_HOME"] = str(cuda_home)
+    os.environ["CUDA_PATH"] = str(cuda_home)
+    os.environ["PATH"] = f"{cuda_home / 'bin'}:{os.environ.get('PATH', '')}"
     os.environ["LD_LIBRARY_PATH"] = (
-        f"{preferred_cuda_home / 'lib64'}:{os.environ.get('LD_LIBRARY_PATH', '')}"
+        f"{cuda_home / 'lib64'}:{os.environ.get('LD_LIBRARY_PATH', '')}"
     )
-    cpp_extension.CUDA_HOME = str(preferred_cuda_home)
-    twell_module.CUDA_HOME = str(preferred_cuda_home)
-
-
-def patch_twell_cuda_12_1_build() -> None:
-    cuda_home = str(getattr(twell_module, "CUDA_HOME", "") or "")
-    if "12.1" not in cuda_home:
-        return
-
-    def load_ext_with_compat(
-        name=twell_module._DEFAULT_EXT_NAME,
-        algorithms=None,
-        verbose=False,
-    ):
-        selected = twell_module._resolve_algorithms_with_deps(
-            twell_module._validate_algorithms(algorithms or ["twell_d2t"])
-        )
-        sources = [
-            str(twell_module._BASE_DIR / twell_module.ALGORITHM_SPECS[key]["source"])
-            for key in selected
-        ]
-        sources.append(str(twell_module._BASE_DIR / "twell.cpp"))
-
-        cuda_cflags = [
-            "-O3",
-            "--use_fast_math",
-            "--expt-relaxed-constexpr",
-            "--expt-extended-lambda",
-            "-D__NV_ATOMIC_RELAXED=0",
-            "-D__NV_THREAD_SCOPE_BLOCK=2",
-        ]
-
-        extra_ldflags = []
-        if twell_module.CUDA_HOME is not None:
-            extra_ldflags.append(f"-L{Path(twell_module.CUDA_HOME) / 'lib64' / 'stubs'}")
-        extra_ldflags.append("-lcuda")
-
-        return twell_module.load(
-            name=name,
-            sources=sources,
-            extra_cflags=["-O3"],
-            extra_cuda_cflags=cuda_cflags,
-            extra_ldflags=extra_ldflags,
-            verbose=verbose,
-        )
-
-    twell_module.load_ext = load_ext_with_compat
-    twell_module._EXT_CACHE.clear()
+    cpp_extension.CUDA_HOME = str(cuda_home)
+    twell_module.CUDA_HOME = str(cuda_home)
 
 
 def resolve_artifact_file(model_path: str, filename: str) -> Path:
@@ -137,13 +114,15 @@ def resolve_state_dict_path(model_path: str) -> Path:
     raise FileNotFoundError(f"Could not resolve model weights for {model_path}")
 
 
-def load_sparse_config(model_path: str, device: torch.device) -> SparseLlamaConfig:
+def load_sparse_config(
+    model_path: str,
+    device: torch.device,
+    attn_implementation: str,
+) -> SparseLlamaConfig:
     print(f"[setup] Loading sparse config from {model_path}", flush=True)
     config_path = resolve_artifact_file(model_path, "config.json")
     config = SparseLlamaConfig(**json.loads(config_path.read_text()))
-    config._attn_implementation = (
-        "flash_attention_2" if device.type == "cuda" else "eager"
-    )
+    config._attn_implementation = attn_implementation if device.type == "cuda" else "eager"
     config.use_cache = False
     return config
 
@@ -479,16 +458,24 @@ def main():
     dtype = parse_dtype(args.dtype)
     device = torch.device(args.device)
     configure_twell_cuda_home()
-    patch_twell_cuda_12_1_build()
     if device.type != "cuda":
         raise RuntimeError("benchmark_inference.py requires --device cuda for TwELL.")
     if not torch.cuda.is_available():
         raise RuntimeError("cuda device requested but cuda is unavailable")
-    validate_twell_shape(args.batch_size, args.seq_len)
     if args.measure_energy:
         print("[setup] Energy measurement enabled", flush=True)
 
-    sparse_config = load_sparse_config(args.model_path, device=device)
+    requested_implementations = args.implementations
+    if requested_implementations == "auto":
+        requested_implementations = "both"
+    if requested_implementations in {"twell", "both"}:
+        validate_twell_shape(args.batch_size, args.seq_len)
+
+    sparse_config = load_sparse_config(
+        args.model_path,
+        device=device,
+        attn_implementation=args.attn_implementation,
+    )
     print("[setup] Resolving checkpoint weights", flush=True)
     state_dict_file = resolve_state_dict_path(args.model_path)
     print(
@@ -503,10 +490,13 @@ def main():
         device=device,
     )
 
-    implementations = [
-        ("twell-flex" if args.flex_kernels else "twell", load_twell_model),
-        ("torch", load_torch_model),
-    ]
+    implementations = []
+    if requested_implementations in {"twell", "both"}:
+        implementations.append(
+            ("twell-flex" if args.flex_kernels else "twell", load_twell_model)
+        )
+    if requested_implementations in {"torch", "both"}:
+        implementations.append(("torch", load_torch_model))
     rows = []
 
     for implementation_name, load_fn in implementations:

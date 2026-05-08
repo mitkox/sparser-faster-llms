@@ -1,6 +1,8 @@
 # TwELL Kernels
 
-TwELL provides Hopper-optimized sparse feed-forward kernels for LLM MLP blocks.
+TwELL provides sparse feed-forward kernels for LLM MLP blocks. Hopper uses the
+WGMMA/TMA dense-to-TwELL gate projection backend; GB10 (`sm_121`) uses a
+CUDA-core dense-to-TwELL backend that produces the same packed TwELL format.
 
 ## Main Python APIs
 
@@ -52,4 +54,3 @@ full fp32 path for the fused gated up/down projection; the default
 
 `TwELLMLP` and `TwELLGatedMLP` also support `inplace=True` to overwrite the input
 activation and reduce memory traffic. 
-
